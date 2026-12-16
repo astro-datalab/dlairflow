@@ -13,9 +13,10 @@ except ImportError:
     from airflow.operators.bash import BashOperator
     # _legacy_bash = True
 from .postgresql import _connection_to_environment
+from .util import prepare_template_parameter
 
 
-def load_table_with_fits2db(connection, schema=None, table=None, load_dir=None):
+def load_table_with_fits2db(connection, schema, table, load_dir):
     """Create a task to load a database table with :command:`fits2db`.
 
     This function assumes that a FITS file is defined by::
@@ -25,23 +26,20 @@ def load_table_with_fits2db(connection, schema=None, table=None, load_dir=None):
     This function also assumes that :command:`fits2db` and :command:`psql` are
     available in the :envvar:`PATH` seen by the Airflow jobs.
 
-    Any undefined keyword arguments are assumed to be runtime DAG parameters,
-    accessed via *e.g.*::
-
-        {{ params.schema }}.{{ params.table }}
+    If any argument begins with the string ``params.`` it is treated
+    as a runtime parameter and inserted into the bash template to be
+    executed accordingly.
 
     Parameters
     ----------
     connection : :class:`str`
         An Airflow database connection string. This is needed to set
-        environment variables. If the connection string is prepended with
-        ``params.`` the actual connection is assumed to be set via a
-        runtime parameter.
-    schema : :class:`str`, optional
+        environment variables.
+    schema : :class:`str`
         The schema in which `table` is defined.
-    table : :class:`str`, optional
+    table : :class:`str`
         The name of the table.
-    load_dir : :class:`str`, optional
+    load_dir : :class:`str`
         FITS file to load is in this directory.
 
     Returns
@@ -58,15 +56,12 @@ def load_table_with_fits2db(connection, schema=None, table=None, load_dir=None):
       encounters an error. This means standard methods to terminate the bash pipeline
       don't work.
     """
-    if schema is None:
-        schema = '{{ params.schema }}'
-    if table is None:
-        table = '{{ params.table }}'
-    if load_dir is None:
-        load_dir = '{{ params.load_dir }}'
+    _schema = prepare_template_parameter(schema)
+    _table = prepare_template_parameter(table)
+    _load_dir = prepare_template_parameter(load_dir)
     env = _connection_to_environment(connection)
-    env['FITS2DB_TABLE'] = f'{schema}.{table}'
-    env['FITS2DB_FILE'] = f'{load_dir}/{schema}.{table}.fits'
+    env['FITS2DB_TABLE'] = f'{_schema}.{_table}'
+    env['FITS2DB_FILE'] = f'{_load_dir}/{_schema}.{_table}.fits'
     load_table_template = "[[ -f ${FITS2DB_FILE} ]] && (fits2db -t ${FITS2DB_TABLE} ${FITS2DB_FILE} | psql)"
     return BashOperator(task_id='load_table_with_fits2db',
                         bash_command=load_table_template,
