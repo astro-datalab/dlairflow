@@ -6,6 +6,7 @@ dlairflow.postgresql
 
 Standard tasks for working with PostgreSQL that can be imported into a DAG.
 """
+from .util import prepare_template_parameter
 # _legacy_bash = False
 try:
     from airflow.providers.standard.operators.bash import BashOperator
@@ -18,8 +19,6 @@ try:
 except ImportError:
     from airflow.providers.postgres.operators.postgres import PostgresOperator
     _legacy_postgres = True
-
-from .util import prepare_template_parameter, gather_template_parameters
 
 
 def _connection_to_environment(connection):
@@ -216,7 +215,7 @@ def index_columns(connection, schema, table, columns, tablespace=None):
         _ts = f" TABLESPACE {_tablespace}"
     else:
         _ts = ''
-    sql_template = f"""--
+    sql_template = """--
 -- Created by dlairflow.postgresql.index_columns().
 --
 """
@@ -229,7 +228,8 @@ def index_columns(connection, schema, table, columns, tablespace=None):
 """
         elif isinstance(col, dict):
             for key, value in col.items():
-                sql_template += f"""CREATE INDEX {_table}_{key}_{value}_idx
+                _key = key.replace('.', '_')
+                sql_template += f"""CREATE INDEX {_table}_{_key}_{value}_idx
     ON {_schema}.{_table} ({key}({value}))
     WITH (fillfactor=100){_ts};
 """
@@ -242,7 +242,7 @@ def index_columns(connection, schema, table, columns, tablespace=None):
     WITH (fillfactor=100){_ts};
 """
         else:
-            sql_template += f"""-- Unknown type: {type(col)}.
+            sql_template += f"""-- Unknown type: {repr(type(col))}.
 """
     return _PostgresOperatorWrapper(sql=sql_template,
                                     conn_id=prepare_template_parameter(connection),
@@ -250,7 +250,7 @@ def index_columns(connection, schema, table, columns, tablespace=None):
 
 
 def primary_key(connection, schema, primary_keys, tablespace=None):
-    """Create a primary key on one or more tables in `schema`.
+    """Create a primary key on one or more tables in ``schema``.
 
     If any argument begins with the string ``params.`` it is treated
     as a runtime parameter and inserted into the SQL template to be
@@ -263,7 +263,7 @@ def primary_key(connection, schema, primary_keys, tablespace=None):
     schema : :class:`str`
         The name of the database schema.
     primary_keys : :class:`dict`
-        A dictionary containing the name of the table in `schema` mapped to the
+        A dictionary containing the name of the table in ``schema`` mapped to the
         primary key column(s). See below for details.
     tablespace : :class:`str`, optional
         Create the indexes in a specific tablespace if set.
@@ -275,9 +275,9 @@ def primary_key(connection, schema, primary_keys, tablespace=None):
 
     Notes
     -----
-    `primary_keys` may be a :class:`dict` containing multiple types:
+    ``primary_keys`` may be a :class:`dict` containing multiple types:
 
-    * The key is the table name within `schema`.
+    * The key is the table name within ``schema``.
     * The value can be:
 
       - :class:`str`: create a primary key on one column.
@@ -290,7 +290,7 @@ def primary_key(connection, schema, primary_keys, tablespace=None):
         _ts = f" TABLESPACE {_tablespace}"
     else:
         _ts = ''
-    sql_template = f"""--
+    sql_template = """--
 -- Created by dlairflow.postgresql.primary_key().
 --
 """
@@ -298,16 +298,16 @@ def primary_key(connection, schema, primary_keys, tablespace=None):
         _table = prepare_template_parameter(table)
         _columns = prepare_template_parameter(columns)
         if isinstance(_columns, str):
-            sql_template += f"""ALTER TABLE {_schema}.{_table} ADD PRIMARY KEY ("{_columns}");
+            sql_template += f"""ALTER TABLE {_schema}.{_table} ADD PRIMARY KEY ("{_columns}")
     WITH (fillfactor=100){_ts};
 """
         elif isinstance(_columns, (list, tuple, set, frozenset)):
             _colc = '", "'.join(_columns)
-            sql_template += f"""ALTER TABLE {_schema}.{_table} ADD PRIMARY KEY ("{_colc}");
+            sql_template += f"""ALTER TABLE {_schema}.{_table} ADD PRIMARY KEY ("{_colc}")
     WITH (fillfactor=100){_ts};
 """
         else:
-            sql_template += f"""-- Unknown type: {_table}: {type(_columns)}.
+            sql_template += f"""-- Unknown type: {_table}: {repr(type(_columns))}.
 """
     return _PostgresOperatorWrapper(sql=sql_template,
                                     conn_id=prepare_template_parameter(connection),
@@ -396,7 +396,7 @@ def vacuum_analyze(connection, schema, table, full=False):
     _tables = prepare_template_parameter(table)
     if isinstance(_tables, str):
         _tables = [_tables]
-    sql_template = f"""--
+    sql_template = """--
 -- Created by dlairflow.postgresql.vacuum_analyze().
 --
 """

@@ -8,8 +8,10 @@ from .test_postgresql import temporary_airflow_home  # noqa: F401
 
 
 @pytest.mark.parametrize('task_function,connection,schema,table,load_dir',
-                         [('load_table_with_fits2db', 'connection_string', 'schema', 'table', 'load_dir'),
-                          ('load_table_with_fits2db', 'params.connection', None, None, None),])
+                         [('load_table_with_fits2db', 'connection_string',
+                           'schema', 'table', 'load_dir'),
+                          ('load_table_with_fits2db', 'params.connection',
+                           'params.schema', 'params.table', 'params.load_dir'),])
 def test_load_table(temporary_airflow_home, task_function, connection, schema, table, load_dir):  # noqa: F811
     """Test various loading functions.
     """
@@ -31,7 +33,7 @@ def test_load_table(temporary_airflow_home, task_function, connection, schema, t
         assert test_operator.env['PGHOST'] == '{{ conn.get("connection_string").host }}'
     else:
         assert test_operator.env['PGHOST'] == '{{ conn.get(params.connection).host }}'
-    if schema is None:
+    if schema.startswith('params.'):
         assert test_operator.env['FITS2DB_FILE'] == ('{{ params.load_dir }}/' +
                                                      '{{ params.schema }}.{{ params.table }}.fits')
     else:

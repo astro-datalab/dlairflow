@@ -4,7 +4,7 @@
 """
 import os
 import pytest
-from ..util import user_scratch, ensure_sql
+from ..util import user_scratch, ensure_sql, prepare_template_parameter
 from .test_postgresql import temporary_airflow_home  # noqa: F401
 
 
@@ -44,3 +44,14 @@ def test_ensure_sql_no_home():
     """
     with pytest.raises(KeyError):
         _ = ensure_sql()
+
+
+@pytest.mark.parametrize('value,result', [('value1', 'value1'),
+                                          ('params.value1', '{{ params.value1 }}'),
+                                          (None, None),
+                                          (['value1', 'params.value2', None],
+                                           ['value1', '{{ params.value2 }}', None])])
+def test_prepare_template_parameter(value, result):
+    """Test formatting of runtime parameters
+    """
+    assert prepare_template_parameter(value) == result

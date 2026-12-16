@@ -2,11 +2,20 @@
 dlairflow Change Log
 ====================
 
-0.1.9 (unreleased)
+0.2.0 (unreleased)
 ------------------
 
-*Planned* modify functions that return operators to allow access to
-parameters passed to a DAG at trigger time or parameters passed via XCom.
+PR `#23`_:
+
+* Functions that return operators can receive runtime parameters. A runtime
+  parameter is denoted by the prefix ``params.``, *e.g* ``params.table1``.
+  Internally, these values are expanded using template notation.
+* SQL files are no longer written out and cached in ``airflow/dags``. Instead,
+  all SQL code is generated on-the-fly, although it is still templated.
+  As a consequence, the ``overwrite`` argument has been removed from a
+  number of functions.
+
+.. _`#23`: https://github.com/astro-datalab/dlairflow/pull/23
 
 0.1.8 (2026-07-15)
 ------------------
