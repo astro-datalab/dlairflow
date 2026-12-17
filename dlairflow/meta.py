@@ -37,9 +37,6 @@ import logging
 import warnings
 import yaml
 from astropy.io import fits
-# from sqlalchemy import MetaData
-# from .postgresql import _connection_to_environment
-from .util import prepare_template_parameter
 try:
     from airflow.sdk import task
 except ImportError:
