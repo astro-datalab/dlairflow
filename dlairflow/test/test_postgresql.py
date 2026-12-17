@@ -246,7 +246,7 @@ def test_primary_key(temporary_airflow_home, schema, keys, tablespace):
         expected_render.append('ALTER TABLE {{ params.schema1 }}.{{ params.table1 }} ' +
                                'ADD PRIMARY KEY ("{{ params.pk1 }}")')
     if tablespace:
-        expected_render.append(f'WITH (fillfactor=100) TABLESPACE {_tablespace};')
+        expected_render.append(f'WITH (fillfactor=100) USING INDEX TABLESPACE {_tablespace};')
     assert all([e in test_operator.sql for e in expected_render])
     # for e in expected_render:
     #     assert e in test_operator.sql

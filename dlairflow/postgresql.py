@@ -287,7 +287,7 @@ def primary_key(connection, schema, primary_keys, tablespace=None):
     _schema = prepare_template_parameter(schema)
     _tablespace = prepare_template_parameter(tablespace)
     if tablespace:
-        _ts = f" TABLESPACE {_tablespace}"
+        _ts = f" USING INDEX TABLESPACE {_tablespace}"
     else:
         _ts = ''
     sql_template = """--
