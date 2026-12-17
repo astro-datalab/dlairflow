@@ -6,12 +6,7 @@ dlairflow.postgresql
 
 Standard tasks for working with PostgreSQL that can be imported into a DAG.
 """
-import os
-try:
-    from airflow.sdk.bases.hook import BaseHook
-except ImportError:
-    from airflow.hooks.base import BaseHook
-from .util import ensure_sql
+from .util import prepare_template_parameter
 # _legacy_bash = False
 try:
     from airflow.providers.standard.operators.bash import BashOperator
@@ -40,11 +35,14 @@ def _connection_to_environment(connection):
         A dictionary suitable for passing to the ``env`` keyword on, *e.g.*
         :class:`~airflow.providers.standard.operators.bash.BashOperator`.
     """
-    conn = BaseHook.get_connection(connection)
-    env = {'PGUSER': conn.login,
-           'PGPASSWORD': conn.password,
-           'PGHOST': conn.host,
-           'PGDATABASE': conn.schema}
+    if connection.startswith('params.'):
+        conn_name = connection
+    else:
+        conn_name = f'"{connection}"'
+    env = {'PGUSER': f'{{{{ conn.get({conn_name}).login }}}}',
+           'PGPASSWORD': f'{{{{ conn.get({conn_name}).password }}}}',
+           'PGHOST': f'{{{{ conn.get({conn_name}).host }}}}',
+           'PGDATABASE': f'{{{{ conn.get({conn_name}).schema }}}}'}
     return env
 
 
@@ -61,6 +59,10 @@ def _PostgresOperatorWrapper(**kwargs):
 def pg_dump_schema(connection, schema, dump_dir):
     """Dump an entire database schema using :command:`pg_dump`.
 
+    If any argument begins with the string ``params.`` it is treated
+    as a runtime parameter and inserted into the bash template to be
+    executed accordingly.
+
     Parameters
     ----------
     connection : :class:`str`
@@ -76,18 +78,23 @@ def pg_dump_schema(connection, schema, dump_dir):
         A BashOperator that will execute :command:`pg_dump`.
     """
     pg_env = _connection_to_environment(connection)
+    _schema = prepare_template_parameter(schema)
+    _dump_dir = prepare_template_parameter(dump_dir)
     return BashOperator(task_id="pg_dump_schema",
-                        bash_command=("[[ -f {{ params.dump_dir }}/{{ params.schema }}.dump ]] || " +
-                                      "pg_dump --schema={{ params.schema }} --format=c " +
-                                      "--file={{ params.dump_dir }}/{{ params.schema }}.dump"),
-                        params={'schema': schema,
-                                'dump_dir': dump_dir},
+                        bash_command=(f"[[ -f {_dump_dir}/{_schema}.dump ]] || " +
+                                      f"pg_dump --schema={_schema} --format=c " +
+                                      f"--file={_dump_dir}/{_schema}.dump"),
                         env=pg_env,
-                        append_env=True)
+                        append_env=True,
+                        do_xcom_push=False)
 
 
 def pg_restore_schema(connection, schema, dump_dir):
     """Restore a database schema using :command:`pg_restore`.
+
+    If any argument begins with the string ``params.`` it is treated
+    as a runtime parameter and inserted into the bash template to be
+    executed accordingly.
 
     Parameters
     ----------
@@ -104,18 +111,23 @@ def pg_restore_schema(connection, schema, dump_dir):
         A BashOperator that will execute :command:`pg_restore`.
     """
     pg_env = _connection_to_environment(connection)
+    _schema = prepare_template_parameter(schema)
+    _dump_dir = prepare_template_parameter(dump_dir)
     return BashOperator(task_id="pg_restore_schema",
-                        bash_command=("[[ -f {{ params.dump_dir }}/{{ params.schema }}.dump ]] && " +
-                                      "pg_restore {{ params.dump_dir }}/{{ params.schema }}.dump"),
-                        params={'schema': schema,
-                                'dump_dir': dump_dir},
+                        bash_command=(f"[[ -f {_dump_dir}/{_schema}.dump ]] && " +
+                                      f"pg_restore {_dump_dir}/{_schema}.dump"),
                         env=pg_env,
-                        append_env=True)
+                        append_env=True,
+                        do_xcom_push=False)
 
 
 def q3c_index(connection, schema, table, ra='ra', dec='dec',
-              tablespace=None, overwrite=False):
-    """Create a q3c index on `schema`.`table`.
+              tablespace=None):
+    """Create a q3c index on ``schema.table``.
+
+    If any argument begins with the string ``params.`` it is treated
+    as a runtime parameter and inserted into the SQL template to be
+    executed accordingly.
 
     Parameters
     ----------
@@ -124,46 +136,48 @@ def q3c_index(connection, schema, table, ra='ra', dec='dec',
     schema : :class:`str`
         The name of the database schema.
     table : :class:`str`
-        The name of the table in `schema`.
+        The name of the table in ``schema``.
     ra : :class:`str`, optional
         Name of the column containing Right Ascension, default 'ra'.
     dec : :class:`str`, optional
         Name of the column containing Declination, default 'dec'.
     tablespace : :class:`str`, optional
         Create the index in a specific tablespace if set.
-    overwrite : :class:`bool`, optional
-        If ``True`` replace any existing SQL template file.
 
     Returns
     -------
     :class:`~airflow.providers.common.sql.operators.sql.SQLExecuteQueryOperator`
         A task to create a q3c index.
     """
-    sql_dir = ensure_sql()
-    sql_basename = "dlairflow.postgresql.q3c_index.sql"
-    sql_file = os.path.join(sql_dir, sql_basename)
-    if overwrite or not os.path.exists(sql_file):
-        sql_data = """--
+    _schema = prepare_template_parameter(schema)
+    _table = prepare_template_parameter(table)
+    _ra = prepare_template_parameter(ra)
+    _dec = prepare_template_parameter(dec)
+    _tablespace = prepare_template_parameter(tablespace)
+    if tablespace:
+        _ts = f" TABLESPACE {_tablespace}"
+    else:
+        _ts = ''
+    sql_template = f"""--
 -- Created by dlairflow.postgresql.q3c_index().
--- Call q3c_index(..., overwrite=True) to replace this file.
 --
-CREATE INDEX {{ params.table }}_q3c_ang2ipix
-    ON {{ params.schema }}.{{ params.table }} (q3c_ang2ipix("{{ params.ra }}", "{{ params.dec }}"))
-    WITH (fillfactor=100){%- if params.tablespace %} TABLESPACE {{ params.tablespace }}{%- endif -%};
-CLUSTER {{ params.table }}_q3c_ang2ipix ON {{ params.schema }}.{{ params.table }};
+CREATE INDEX {_table}_q3c_ang2ipix
+    ON {_schema}.{_table} (q3c_ang2ipix("{_ra}", "{_dec}"))
+    WITH (fillfactor=100){_ts};
+CLUSTER {_table}_q3c_ang2ipix ON {_schema}.{_table};
 """
-        with open(sql_file, 'w') as s:
-            s.write(sql_data)
-    return _PostgresOperatorWrapper(sql=f"sql/{sql_basename}",
-                                    params={'schema': schema, 'table': table,
-                                            'ra': ra, 'dec': dec,
-                                            'tablespace': tablespace},
-                                    conn_id=connection,
+    return _PostgresOperatorWrapper(sql=sql_template,
+                                    conn_id=prepare_template_parameter(connection),
                                     task_id="q3c_index")
 
 
-def index_columns(connection, schema, table, columns, tablespace=None, overwrite=False):
-    """Create "generic" indexes for a set of columns
+def index_columns(connection, schema, table, columns, tablespace=None):
+    """Create "generic" indexes for a set of columns.
+
+    If any argument begins with the string ``params.`` it is treated
+    as a runtime parameter and inserted into the SQL template to be
+    executed accordingly. *Exception*: the names associated with
+    function indexes (see below) are treated as pure values.
 
     Parameters
     ----------
@@ -172,14 +186,12 @@ def index_columns(connection, schema, table, columns, tablespace=None, overwrite
     schema : :class:`str`
         The name of the database schema.
     table : :class:`str`
-        The name of the table in `schema`.
+        The name of the table in ``schema``.
     columns : :class:`list`
         A list of columns to index. See below for the possible entries in
         the list of columns.
     tablespace : :class:`str`, optional
         Create the indexes in a specific tablespace if set.
-    overwrite : :class:`bool`, optional
-        If ``True`` replace any existing SQL template file.
 
     Returns
     -------
@@ -196,46 +208,53 @@ def index_columns(connection, schema, table, columns, tablespace=None, overwrite
       and the value is the column that is the argument to the function.
     * Any other type in `columns` will be ignored.
     """
-    sql_dir = ensure_sql()
-    sql_basename = "dlairflow.postgresql.index_columns.sql"
-    sql_file = os.path.join(sql_dir, sql_basename)
-    if overwrite or not os.path.exists(sql_file):
-        sql_data = """--
+    _schema = prepare_template_parameter(schema)
+    _table = prepare_template_parameter(table)
+    _tablespace = prepare_template_parameter(tablespace)
+    if tablespace:
+        _ts = f" TABLESPACE {_tablespace}"
+    else:
+        _ts = ''
+    sql_template = """--
 -- Created by dlairflow.postgresql.index_columns().
--- Call index_columns(..., overwrite=True) to replace this file.
 --
-{% for col in params.columns %}
-{% if col is string -%}
-CREATE INDEX {{ params.table }}_{{ col }}_idx
-    ON {{ params.schema }}.{{ params.table }} ("{{ col }}")
-    WITH (fillfactor=100){%- if params.tablespace %} TABLESPACE {{ params.tablespace }}{%- endif -%};
-{% elif col is mapping -%}
-{% for key, value in col.items() -%}
-CREATE_INDEX {{ params.table }}_{{ key|replace('.', '_') }}_{{ value }}_idx
-    ON {{ params.schema }}.{{ params.table }} ({{ key }}({{ value }}))
-    WITH (fillfactor=100){%- if params.tablespace %} TABLESPACE {{ params.tablespace }}{%- endif -%};
-{% endfor %}
-{% elif col is sequence -%}
-CREATE INDEX {{ params.table }}_{{ col|join("_") }}_idx
-    ON {{ params.schema }}.{{ params.table }} ("{{ col|join('", "') }}")
-    WITH (fillfactor=100){%- if params.tablespace %} TABLESPACE {{ params.tablespace }}{%- endif -%};
-{% else -%}
--- Unknown type: {{ col }}.
-{% endif -%}
-{% endfor %}
 """
-        with open(sql_file, 'w') as s:
-            s.write(sql_data)
-    return _PostgresOperatorWrapper(sql=f"sql/{sql_basename}",
-                                    params={'schema': schema, 'table': table,
-                                            'columns': columns,
-                                            'tablespace': tablespace},
-                                    conn_id=connection,
+    for col in columns:
+        if isinstance(col, str):
+            _col = prepare_template_parameter(col)
+            sql_template += f"""CREATE INDEX {_table}_{_col}_idx
+    ON {_schema}.{_table} ("{_col}")
+    WITH (fillfactor=100){_ts};
+"""
+        elif isinstance(col, dict):
+            for key, value in col.items():
+                _key = key.replace('.', '_')
+                sql_template += f"""CREATE INDEX {_table}_{_key}_{value}_idx
+    ON {_schema}.{_table} ({key}({value}))
+    WITH (fillfactor=100){_ts};
+"""
+        elif isinstance(col, (list, tuple, set, frozenset)):
+            _col = prepare_template_parameter(col)
+            _colu = '_'.join(_col)
+            _colc = '", "'.join(_col)
+            sql_template += f"""CREATE INDEX {_table}_{_colu}_idx
+    ON {_schema}.{_table} ("{_colc}")
+    WITH (fillfactor=100){_ts};
+"""
+        else:
+            sql_template += f"""-- Unknown type: {repr(type(col))}.
+"""
+    return _PostgresOperatorWrapper(sql=sql_template,
+                                    conn_id=prepare_template_parameter(connection),
                                     task_id="index_columns")
 
 
-def primary_key(connection, schema, primary_keys, tablespace=None, overwrite=False):
-    """Create a primary key on one or more tables in `schema`.
+def primary_key(connection, schema, primary_keys, tablespace=None):
+    """Create a primary key on one or more tables in ``schema``.
+
+    If any argument begins with the string ``params.`` it is treated
+    as a runtime parameter and inserted into the SQL template to be
+    executed accordingly.
 
     Parameters
     ----------
@@ -244,12 +263,10 @@ def primary_key(connection, schema, primary_keys, tablespace=None, overwrite=Fal
     schema : :class:`str`
         The name of the database schema.
     primary_keys : :class:`dict`
-        A dictionary containing the of the table in `schema` mapped to the
+        A dictionary containing the name of the table in ``schema`` mapped to the
         primary key column(s). See below for details.
     tablespace : :class:`str`, optional
         Create the indexes in a specific tablespace if set.
-    overwrite : :class:`bool`, optional
-        If ``True`` replace any existing SQL template file.
 
     Returns
     -------
@@ -258,48 +275,52 @@ def primary_key(connection, schema, primary_keys, tablespace=None, overwrite=Fal
 
     Notes
     -----
-    `primary_keys` may be a :class:`dict` containing multiple types:
+    ``primary_keys`` may be a :class:`dict` containing multiple types:
 
-    * The key is the table name within `schema`.
+    * The key is the table name within ``schema``.
     * The value can be:
 
       - :class:`str`: create a primary key on one column.
       - :class:`tuple`: create a primary key on the set of columns in the tuple.
       - Any other type will be ignored.
     """
-    sql_dir = ensure_sql()
-    sql_basename = "dlairflow.postgresql.primary_key.sql"
-    sql_file = os.path.join(sql_dir, sql_basename)
-    if overwrite or not os.path.exists(sql_file):
-        sql_data = """--
+    _schema = prepare_template_parameter(schema)
+    _tablespace = prepare_template_parameter(tablespace)
+    if tablespace:
+        _ts = f" USING INDEX TABLESPACE {_tablespace}"
+    else:
+        _ts = ''
+    sql_template = """--
 -- Created by dlairflow.postgresql.primary_key().
--- Call primary_key(..., overwrite=True) to replace this file.
 --
-{% for table, columns in params.primary_keys.items() %}
-{% if columns is string -%}
-ALTER TABLE {{ params.schema }}.{{ table }} ADD PRIMARY KEY ("{{ columns }}")
-    WITH (fillfactor=100){%- if params.tablespace %} USING INDEX TABLESPACE {{ params.tablespace }}{%- endif -%};
-{% elif columns is sequence -%}
-ALTER TABLE {{ params.schema }}.{{ table }} ADD PRIMARY KEY ("{{ columns|join('", "') }}")
-    WITH (fillfactor=100){%- if params.tablespace %} USING INDEX TABLESPACE {{ params.tablespace }}{%- endif -%};
-{% else -%}
--- Unknown type: {{ columns }}.
-{% endif -%}
-{% endfor %}
 """
-        with open(sql_file, 'w') as s:
-            s.write(sql_data)
-    return _PostgresOperatorWrapper(sql=f"sql/{sql_basename}",
-                                    params={'schema': schema,
-                                            'primary_keys': primary_keys,
-                                            'tablespace': tablespace},
-                                    conn_id=connection,
+    for table, columns in primary_keys.items():
+        _table = prepare_template_parameter(table)
+        _columns = prepare_template_parameter(columns)
+        if isinstance(_columns, str):
+            sql_template += f"""ALTER TABLE {_schema}.{_table} ADD PRIMARY KEY ("{_columns}")
+    WITH (fillfactor=100){_ts};
+"""
+        elif isinstance(_columns, (list, tuple, set, frozenset)):
+            _colc = '", "'.join(_columns)
+            sql_template += f"""ALTER TABLE {_schema}.{_table} ADD PRIMARY KEY ("{_colc}")
+    WITH (fillfactor=100){_ts};
+"""
+        else:
+            sql_template += f"""-- Unknown type: {_table}: {repr(type(_columns))}.
+"""
+    return _PostgresOperatorWrapper(sql=sql_template,
+                                    conn_id=prepare_template_parameter(connection),
                                     task_id="primary_key")
 
 
-def truncate_table(connection, schema, table, restart=False, cascade=False,
-                   overwrite=False):
+def truncate_table(connection, schema, table, restart=False, cascade=False):
     """Run ``TRUNCATE TABLE`` on one or more tables in `schema`.
+
+    If any argument or entry in an argument begins with the string ``params.``
+    it is treated as a runtime parameter and inserted into the SQL template to be
+    executed accordingly. *Exception*: ``restart`` and ``cascade`` are treated as
+    pure :class:`bool`.
 
     Parameters
     ----------
@@ -315,53 +336,38 @@ def truncate_table(connection, schema, table, restart=False, cascade=False,
     cascade : :class:`bool`, optional
         If ``True``, the ``TRUNCATE`` command will also truncate tables connected
         by foreign key relationships. *This is extrememly dangerous!*
-    overwrite : :class:`bool`, optional
-        If ``True``, replace any existing SQL template file.
 
     Returns
     -------
     :class:`~airflow.providers.common.sql.operators.sql.SQLExecuteQueryOperator`
         A task to run a ``TRUNCATE TABLE`` command.
-
-    Raises
-    ------
-    :exc:`ValueError`
-        If `table` is not a string or list-like object.
-
     """
-    if isinstance(table, str):
-        tables = [table]
-    elif isinstance(table, (list, tuple, set, frozenset)):
-        tables = table
-    else:
-        raise ValueError("Unknown type for table, must be string or list-like!")
-    sql_dir = ensure_sql()
-    sql_basename = "dlairflow.postgresql.truncate_table.sql"
-    sql_file = os.path.join(sql_dir, sql_basename)
-    if overwrite or not os.path.exists(sql_file):
-        sql_data = """--
+    _schema = prepare_template_parameter(schema)
+    _tables = prepare_template_parameter(table)
+    if isinstance(_tables, str):
+        _tables = [_tables]
+    schema_tables = ", ".join([f"{_schema}.{_t}" for _t in _tables])
+    sql_template = f"""--
 -- Created by dlairflow.postgresql.truncate_table().
--- Call truncate_table(..., overwrite=True) to replace this file.
 --
-TRUNCATE TABLE {% for table in params.tables -%}
-    {{ params.schema }}.{{ table }}{{ '' if loop.last else ', ' }}
-    {%- endfor %}
-    {% if params.restart -%}RESTART{%- else -%}CONTINUE{%- endif %} IDENTITY
-    {% if params.cascade -%}CASCADE{%- else -%}RESTRICT{%- endif %};
+TRUNCATE TABLE
+    {schema_tables}
+    {{% if params._tt_restart -%}}RESTART{{%- else -%}}CONTINUE{{%- endif %}} IDENTITY
+    {{% if params._tt_cascade -%}}CASCADE{{%- else -%}}RESTRICT{{%- endif %}};
 """
-        with open(sql_file, 'w') as s:
-            s.write(sql_data)
-    return _PostgresOperatorWrapper(sql=f"sql/{sql_basename}",
-                                    params={'schema': schema,
-                                            'tables': tables,
-                                            'restart': restart,
-                                            'cascade': cascade},
-                                    conn_id=connection,
+    return _PostgresOperatorWrapper(sql=sql_template,
+                                    params={'_tt_restart': restart,
+                                            '_tt_cascade': cascade},
+                                    conn_id=prepare_template_parameter(connection),
                                     task_id="truncate_table")
 
 
-def vacuum_analyze(connection, schema, table, full=False, overwrite=False):
+def vacuum_analyze(connection, schema, table, full=False):
     """Run ``VACUUM`` and ``ANALYZE`` on one or more tables in `schema`.
+
+    If any argument or entry in an argument begins with the string ``params.``
+    it is treated as a runtime parameter and inserted into the SQL template to be
+    executed accordingly. *Exception*: ``full`` is treated as a pure :class:`bool`.
 
     Parameters
     ----------
@@ -373,50 +379,31 @@ def vacuum_analyze(connection, schema, table, full=False, overwrite=False):
         The table(s) to operate on.
     full : :class:`bool`, optional
         If ``True``, run ``VACUUM FULL``.
-    overwrite : :class:`bool`, optional
-        If ``True`` replace any existing SQL template file.
 
     Returns
     -------
     :class:`~airflow.providers.common.sql.operators.sql.SQLExecuteQueryOperator`
         A task to run a ``VACUUM`` command.
 
-    Raises
-    ------
-    :exc:`ValueError`
-        If `table` is not a string or list-like object.
-
     Notes
     -----
     The returned :class:`~airflow.providers.common.sql.operators.sql.SQLExecuteQueryOperator`
-    has `autocommit=True` set, which inhibits execution of SQL commands in a
+    has ``autocommit=True`` set, which inhibits execution of SQL commands in a
     transaction block. Normally a transaction block is a good thing, but ``VACUUM``
     cannot be run in a transaction block.
     """
-    if isinstance(table, str):
-        tables = [table]
-    elif isinstance(table, (list, tuple, set, frozenset)):
-        tables = table
-    else:
-        raise ValueError("Unknown type for table, must be string or list-like!")
-    sql_dir = ensure_sql()
-    sql_basename = "dlairflow.postgresql.vacuum_analyze.sql"
-    sql_file = os.path.join(sql_dir, sql_basename)
-    if overwrite or not os.path.exists(sql_file):
-        sql_data = """--
+    _schema = prepare_template_parameter(schema)
+    _tables = prepare_template_parameter(table)
+    if isinstance(_tables, str):
+        _tables = [_tables]
+    sql_template = """--
 -- Created by dlairflow.postgresql.vacuum_analyze().
--- Call vacuum_analyze(..., overwrite=True) to replace this file.
 --
-{% for table in params.tables %}
-VACUUM {% if params.full -%}FULL{%- endif %} VERBOSE ANALYZE {{ params.schema }}.{{ table }};
-{% endfor %}
 """
-        with open(sql_file, 'w') as s:
-            s.write(sql_data)
-    return _PostgresOperatorWrapper(sql=f"sql/{sql_basename}",
+    for _t in _tables:
+        sql_template += f"VACUUM {{% if params._va_full -%}}FULL{{%- endif %}} VERBOSE ANALYZE {_schema}.{_t};\n"
+    return _PostgresOperatorWrapper(sql=sql_template,
                                     autocommit=True,
-                                    params={'schema': schema,
-                                            'tables': tables,
-                                            'full': full},
-                                    conn_id=connection,
+                                    params={'_va_full': full},
+                                    conn_id=prepare_template_parameter(connection),
                                     task_id="vacuum_analyze")

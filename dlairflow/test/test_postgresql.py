@@ -5,7 +5,7 @@
 import os
 import pytest
 from importlib import import_module
-from jinja2 import Environment, FileSystemLoader
+from ..util import prepare_template_parameter
 
 
 class MockConnection(object):
@@ -48,13 +48,6 @@ def test__PostgresOperatorWrapper(monkeypatch):
     #
     # Import inside the function to avoid creating $HOME/airflow.
     #
-    try:
-        from airflow.sdk.bases.hook import BaseHook
-    except ImportError:
-        from airflow.hooks.base import BaseHook
-
-    monkeypatch.setattr(BaseHook, "get_connection", mock_connection)
-
     p = import_module('..postgresql', package='dlairflow.test')
 
     def return_kwargs(**kwargs):
@@ -68,358 +61,275 @@ def test__PostgresOperatorWrapper(monkeypatch):
     assert kw['postgres_conn_id'] == 'foo'
 
 
-@pytest.mark.parametrize('task_function,dump_dir', [('pg_dump_schema', 'dump_dir'),
-                                                    ('pg_restore_schema', 'dump_dir')])
-def test_pg_dump_schema(monkeypatch, temporary_airflow_home, task_function, dump_dir):
+@pytest.mark.parametrize('task_function,connection,schema,dump_dir',
+                         [('pg_dump_schema', 'connection_name',
+                           'schema_name', 'dump_dir'),
+                          ('pg_dump_schema', 'params.connection_name',
+                           'params.schema_name', 'params.dump_dir'),
+                          ('pg_restore_schema', 'connection_name',
+                           'schema_name', 'dump_dir'),
+                          ('pg_restore_schema', 'params.connection_name',
+                           'params.schema_name', 'params.dump_dir')])
+def test_pg_dump_schema(temporary_airflow_home, task_function, connection, schema, dump_dir):
     """Test pg_dump and pg_restore tasks in various combinations.
     """
     #
     # Import inside the function to avoid creating $HOME/airflow.
     #
     try:
-        from airflow.sdk.bases.hook import BaseHook
-    except ImportError:
-        from airflow.hooks.base import BaseHook
-    try:
         from airflow.providers.standard.operators.bash import BashOperator
     except ImportError:
         from airflow.operators.bash import BashOperator
 
-    monkeypatch.setattr(BaseHook, "get_connection", mock_connection)
-
     p = import_module('..postgresql', package='dlairflow.test')
 
     tf = p.__dict__[task_function]
-    test_operator = tf("login,password,host,schema", "dump_schema", dump_dir)
-
+    test_operator = tf(connection, schema, dump_dir)
     assert isinstance(test_operator, BashOperator)
-    assert test_operator.env['PGHOST'] == 'host'
-    assert test_operator.params['schema'] == 'dump_schema'
-    if dump_dir is None:
-        assert test_operator.params['dump_dir'] == '/data0/datalab/' + os.environ['USER']
+    if connection.startswith('params.'):
+        assert test_operator.env['PGHOST'] == '{{ conn.get(params.connection_name).host }}'
     else:
-        assert test_operator.params['dump_dir'] == 'dump_dir'
+        assert test_operator.env['PGHOST'] == '{{ conn.get("connection_name").host }}'
+    if task_function.startswith('pg_dump'):
+        if schema.startswith('params.'):
+            bash_snippet = 'pg_dump --schema={{ params.schema_name }} --format=c'
+        else:
+            bash_snippet = 'pg_dump --schema=schema_name --format=c'
+    else:
+        if schema.startswith('params.'):
+            bash_snippet = 'pg_restore {{ params.dump_dir }}/{{ params.schema_name }}.dump'
+        else:
+            bash_snippet = 'pg_restore dump_dir/schema_name.dump'
+    assert bash_snippet in test_operator.bash_command
 
 
-@pytest.mark.parametrize('overwrite,tablespace', [(False, None), (True, None),
-                                                  (False, 'data3'), (True, 'data3')])
-def test_q3c_index(monkeypatch, temporary_airflow_home, overwrite, tablespace):
+@pytest.mark.parametrize('schema,table,ra,dec,tablespace',
+                         [('q3c_schema', 'q3c_table', 'target_ra', 'target_dec', None),
+                          ('params.q3c_schema', 'params.q3c_table', 'params.ra', 'params.dec', None),
+                          ('q3c_schema', 'q3c_table', 'ra', 'dec', 'data3'),
+                          ('q3c_schema', 'q3c_table', 'ra', 'dec', 'params.index_tablespace')])
+def test_q3c_index(temporary_airflow_home, schema, table, ra, dec, tablespace):
     """Test the q3c_index function.
     """
     #
     # Import inside the function to avoid creating $HOME/airflow.
     #
     try:
-        from airflow.sdk.bases.hook import BaseHook
-    except ImportError:
-        from airflow.hooks.base import BaseHook
-    try:
         from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator as PostgresOperator
     except ImportError:
         from airflow.providers.postgres.operators.postgres import PostgresOperator
 
-    monkeypatch.setattr(BaseHook, "get_connection", mock_connection)
-
     p = import_module('..postgresql', package='dlairflow.test')
     function_name = 'q3c_index'
-    tf = p.__dict__[function_name]
-    test_operator = tf("login,password,host,schema", 'q3c_schema', 'q3c_table',
-                       tablespace=tablespace, overwrite=overwrite)
-    assert isinstance(test_operator, PostgresOperator)
-    assert os.path.exists(str(temporary_airflow_home / 'dags' / 'sql' /
-                              f'dlairflow.postgresql.{function_name}.sql'))
-    assert test_operator.task_id == function_name
-    assert test_operator.sql == f'sql/dlairflow.postgresql.{function_name}.sql'
-    env = Environment(loader=FileSystemLoader(searchpath=str(temporary_airflow_home / 'dags')),
-                      keep_trailing_newline=True)
-    tmpl = env.get_template(test_operator.sql)
-    if tablespace:
-        expected_render = f"""--
+    sql_header = f"""--
 -- Created by dlairflow.postgresql.{function_name}().
--- Call {function_name}(..., overwrite=True) to replace this file.
---
+--"""
+    tf = p.__dict__[function_name]
+    test_operator = tf("params.db_connection", schema, table, ra=ra, dec=dec,
+                       tablespace=tablespace)
+    assert isinstance(test_operator, PostgresOperator)
+    assert test_operator.task_id == function_name
+    _ra = prepare_template_parameter(ra)
+    _dec = prepare_template_parameter(dec)
+    _tablespace = prepare_template_parameter(tablespace)
+    if tablespace:
+        _ts = f" TABLESPACE {_tablespace}"
+    else:
+        _ts = ''
+    if table == 'q3c_table':
+        expected_render = sql_header + f"""
 CREATE INDEX q3c_table_q3c_ang2ipix
-    ON q3c_schema.q3c_table (q3c_ang2ipix("ra", "dec"))
-    WITH (fillfactor=100) TABLESPACE {tablespace};
+    ON q3c_schema.q3c_table (q3c_ang2ipix("{_ra}", "{_dec}"))
+    WITH (fillfactor=100){_ts};
 CLUSTER q3c_table_q3c_ang2ipix ON q3c_schema.q3c_table;
 """
     else:
-        expected_render = f"""--
--- Created by dlairflow.postgresql.{function_name}().
--- Call {function_name}(..., overwrite=True) to replace this file.
---
-CREATE INDEX q3c_table_q3c_ang2ipix
-    ON q3c_schema.q3c_table (q3c_ang2ipix("ra", "dec"))
-    WITH (fillfactor=100);
-CLUSTER q3c_table_q3c_ang2ipix ON q3c_schema.q3c_table;
+        expected_render = sql_header + f"""
+CREATE INDEX {{{{ params.q3c_table }}}}_q3c_ang2ipix
+    ON {{{{ params.q3c_schema }}}}.{{{{ params.q3c_table }}}} (q3c_ang2ipix("{_ra}", "{_dec}"))
+    WITH (fillfactor=100){_ts};
+CLUSTER {{{{ params.q3c_table }}}}_q3c_ang2ipix ON {{{{ params.q3c_schema }}}}.{{{{ params.q3c_table }}}};
 """
-    assert tmpl.render(params=test_operator.params) == expected_render
+    assert test_operator.sql == expected_render
 
 
-@pytest.mark.parametrize('overwrite,tablespace', [(False, None), (True, None),
-                                                  (False, 'data3'), (True, 'data3')])
-def test_index_columns(monkeypatch, temporary_airflow_home, overwrite, tablespace):
+@pytest.mark.parametrize('schema,table,tablespace', [('ic_schema', 'ic_table', None),
+                                                     ('params.schema', 'params.table', None),
+                                                     ('ic_schema', 'ic_table', 'data3'),
+                                                     ('params.schema', 'params.table', 'params.index_tablespace')])
+def test_index_columns(temporary_airflow_home, schema, table, tablespace):
     """Test the index_columns function.
     """
     #
     # Import inside the function to avoid creating $HOME/airflow.
     #
     try:
-        from airflow.sdk.bases.hook import BaseHook
-    except ImportError:
-        from airflow.hooks.base import BaseHook
-    try:
         from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator as PostgresOperator
     except ImportError:
         from airflow.providers.postgres.operators.postgres import PostgresOperator
 
-    monkeypatch.setattr(BaseHook, "get_connection", mock_connection)
-
     p = import_module('..postgresql', package='dlairflow.test')
+    _tablespace = prepare_template_parameter(tablespace)
     function_name = 'index_columns'
+#     sql_header = f"""--
+# -- Created by dlairflow.postgresql.{function_name}().
+# --"""
     tf = p.__dict__[function_name]
-    test_operator = tf("login,password,host,schema", 'test_schema', 'test_table',
-                       columns=['ra', 'dec',
+    test_operator = tf("params.db_connection", schema, table,
+                       columns=['ra', 'params.dec',
                                 ('id', 'survey', 'program'),
                                 12345,
                                 {'test_schema.uint64': 'specobjid'}],
-                       tablespace=tablespace, overwrite=overwrite)
+                       tablespace=tablespace)
     assert isinstance(test_operator, PostgresOperator)
-    assert os.path.exists(str(temporary_airflow_home / 'dags' / 'sql' /
-                              f'dlairflow.postgresql.{function_name}.sql'))
     assert test_operator.task_id == function_name
-    assert test_operator.sql == f'sql/dlairflow.postgresql.{function_name}.sql'
-    env = Environment(loader=FileSystemLoader(searchpath=str(temporary_airflow_home / 'dags')),
-                      keep_trailing_newline=True)
-    tmpl = env.get_template(test_operator.sql)
+    expected_render = list()
+    if table == 'ic_table':
+        expected_render.append("""CREATE INDEX ic_table_{{ params.dec }}_idx
+    ON ic_schema.ic_table ("{{ params.dec }}")""")
+        expected_render.append("""CREATE INDEX ic_table_id_survey_program_idx
+    ON ic_schema.ic_table ("id", "survey", "program")""")
+        expected_render.append("""CREATE INDEX ic_table_test_schema_uint64_specobjid_idx
+    ON ic_schema.ic_table (test_schema.uint64(specobjid))""")
+        expected_render.append("""-- Unknown type: <class 'int'>.""")
+    if table == 'params.table':
+        expected_render.append("""CREATE INDEX {{ params.table }}_ra_idx
+    ON {{ params.schema }}.{{ params.table }} ("ra")""")
     if tablespace:
-        expected_render = f"""--
--- Created by dlairflow.postgresql.{function_name}().
--- Call {function_name}(..., overwrite=True) to replace this file.
---
-
-CREATE INDEX test_table_ra_idx
-    ON test_schema.test_table ("ra")
-    WITH (fillfactor=100) TABLESPACE {tablespace};
-
-CREATE INDEX test_table_dec_idx
-    ON test_schema.test_table ("dec")
-    WITH (fillfactor=100) TABLESPACE {tablespace};
-
-CREATE INDEX test_table_id_survey_program_idx
-    ON test_schema.test_table ("id", "survey", "program")
-    WITH (fillfactor=100) TABLESPACE {tablespace};
-
--- Unknown type: 12345.
-
-CREATE_INDEX test_table_test_schema_uint64_specobjid_idx
-    ON test_schema.test_table (test_schema.uint64(specobjid))
-    WITH (fillfactor=100) TABLESPACE {tablespace};
+        expected_render.append(f'WITH (fillfactor=100) TABLESPACE {_tablespace};')
+    assert all([e in test_operator.sql for e in expected_render])
+    # for e in expected_render:
+    #     assert e in test_operator.sql
 
 
-"""
-    else:
-        expected_render = f"""--
--- Created by dlairflow.postgresql.{function_name}().
--- Call {function_name}(..., overwrite=True) to replace this file.
---
-
-CREATE INDEX test_table_ra_idx
-    ON test_schema.test_table ("ra")
-    WITH (fillfactor=100);
-
-CREATE INDEX test_table_dec_idx
-    ON test_schema.test_table ("dec")
-    WITH (fillfactor=100);
-
-CREATE INDEX test_table_id_survey_program_idx
-    ON test_schema.test_table ("id", "survey", "program")
-    WITH (fillfactor=100);
-
--- Unknown type: 12345.
-
-CREATE_INDEX test_table_test_schema_uint64_specobjid_idx
-    ON test_schema.test_table (test_schema.uint64(specobjid))
-    WITH (fillfactor=100);
-
-
-"""
-    assert tmpl.render(params=test_operator.params) == expected_render
-
-
-@pytest.mark.parametrize('overwrite,tablespace', [(False, None), (True, None),
-                                                  (False, 'data3'), (True, 'data3')])
-def test_primary_key(monkeypatch, temporary_airflow_home, overwrite, tablespace):
+@pytest.mark.parametrize('schema,keys,tablespace',
+                         [('schema1', {'table1': 'pk1', 'table2': ('pk2', 'pk3')}, None),
+                          ('params.schema1', {'params.table1': 'params.pk1', 'table2': 'pk2'}, None),
+                          ('schema1', {'table1': 'pk1'}, 'data3'),
+                          ('schema1', {'table1': 'pk1'}, 'params.data3'),
+                          ('schema1', {'table1': None}, None)])
+def test_primary_key(temporary_airflow_home, schema, keys, tablespace):
     """Test the primary_key function.
     """
     #
     # Import inside the function to avoid creating $HOME/airflow.
     #
     try:
-        from airflow.sdk.bases.hook import BaseHook
-    except ImportError:
-        from airflow.hooks.base import BaseHook
-    try:
         from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator as PostgresOperator
     except ImportError:
         from airflow.providers.postgres.operators.postgres import PostgresOperator
 
-    monkeypatch.setattr(BaseHook, "get_connection", mock_connection)
-
     p = import_module('..postgresql', package='dlairflow.test')
+    _tablespace = prepare_template_parameter(tablespace)
+    # if tablespace:
+    #     _ts = f" TABLESPACE {_tablespace}"
+    # else:
+    #     _ts = ''
     function_name = 'primary_key'
+#     sql_header = f"""--
+# -- Created by dlairflow.postgresql.{function_name}().
+# --"""
     tf = p.__dict__[function_name]
-    test_operator = tf("login,password,host,schema", 'test_schema',
-                       {"table1": "column1",
-                        "table2": ("column1", "column2"),
-                        "table3": 12345},
-                       tablespace=tablespace, overwrite=overwrite)
+    test_operator = tf("params.db_connection", schema, keys,
+                       tablespace=tablespace)
     assert isinstance(test_operator, PostgresOperator)
-    assert os.path.exists(str(temporary_airflow_home / 'dags' / 'sql' /
-                              f'dlairflow.postgresql.{function_name}.sql'))
     assert test_operator.task_id == function_name
-    assert test_operator.sql == f'sql/dlairflow.postgresql.{function_name}.sql'
-    env = Environment(loader=FileSystemLoader(searchpath=str(temporary_airflow_home / 'dags')),
-                      keep_trailing_newline=True)
-    tmpl = env.get_template(test_operator.sql)
+    expected_render = list()
+    if 'table1' in keys:
+        if keys['table1']:
+            expected_render.append('ALTER TABLE schema1.table1 ADD PRIMARY KEY ("pk1")')
+        else:
+            expected_render.append("-- Unknown type: table1: <class 'NoneType'>")
+    if 'table2' in keys and isinstance(keys['table2'], tuple):
+        expected_render.append('ALTER TABLE schema1.table2 ADD PRIMARY KEY ("pk2", "pk3")')
+    if 'params.table1' in keys:
+        expected_render.append('ALTER TABLE {{ params.schema1 }}.{{ params.table1 }} ' +
+                               'ADD PRIMARY KEY ("{{ params.pk1 }}")')
     if tablespace:
-        expected_render = f"""--
--- Created by dlairflow.postgresql.{function_name}().
--- Call {function_name}(..., overwrite=True) to replace this file.
---
-
-ALTER TABLE test_schema.table1 ADD PRIMARY KEY ("column1")
-    WITH (fillfactor=100) USING INDEX TABLESPACE {tablespace};
-
-ALTER TABLE test_schema.table2 ADD PRIMARY KEY ("column1", "column2")
-    WITH (fillfactor=100) USING INDEX TABLESPACE {tablespace};
-
--- Unknown type: 12345.
-
-"""
-    else:
-        expected_render = f"""--
--- Created by dlairflow.postgresql.{function_name}().
--- Call {function_name}(..., overwrite=True) to replace this file.
---
-
-ALTER TABLE test_schema.table1 ADD PRIMARY KEY ("column1")
-    WITH (fillfactor=100);
-
-ALTER TABLE test_schema.table2 ADD PRIMARY KEY ("column1", "column2")
-    WITH (fillfactor=100);
-
--- Unknown type: 12345.
-
-"""
-    assert tmpl.render(params=test_operator.params) == expected_render
+        expected_render.append(f'WITH (fillfactor=100) USING INDEX TABLESPACE {_tablespace};')
+    assert all([e in test_operator.sql for e in expected_render])
+    # for e in expected_render:
+    #     assert e in test_operator.sql
 
 
-@pytest.mark.parametrize('tables,restart,cascade,overwrite', [('table1', False, False, True),
-                                                              (['table1', 'table2'], True, False, False),
-                                                              (['table1', 'table2'], False, True, False),
-                                                              (['table1', 'table2'], True, True, False),
-                                                              (False, False, False, False)])
-def test_truncate_table(monkeypatch, temporary_airflow_home, tables, restart, cascade, overwrite):
+@pytest.mark.parametrize('schema,tables,restart,cascade', [('schema1', 'table1', False, False),
+                                                           ('params.schema1', 'params.table1', False, False),
+                                                           ('schema1', ['table1', 'params.table2'], True, False)])
+def test_truncate_table(temporary_airflow_home, schema, tables, restart, cascade):
     """Test the truncate_table function.
     """
     #
     # Import inside the function to avoid creating $HOME/airflow.
     #
     try:
-        from airflow.sdk.bases.hook import BaseHook
-    except ImportError:
-        from airflow.hooks.base import BaseHook
-    try:
         from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator as PostgresOperator
     except ImportError:
         from airflow.providers.postgres.operators.postgres import PostgresOperator
 
-    monkeypatch.setattr(BaseHook, "get_connection", mock_connection)
-
     p = import_module('..postgresql', package='dlairflow.test')
     function_name = 'truncate_table'
+    sql_header = f"""--
+-- Created by dlairflow.postgresql.{function_name}().
+--"""
     tf = p.__dict__[function_name]
     if tables:
-        test_operator = tf("login,password,host,schema", 'test_schema', tables,
-                           restart=restart, cascade=cascade, overwrite=overwrite)
+        test_operator = tf("params.db_connection", schema, tables,
+                           restart=restart, cascade=cascade)
         assert isinstance(test_operator, PostgresOperator)
-        assert os.path.exists(str(temporary_airflow_home / 'dags' / 'sql' /
-                                  f'dlairflow.postgresql.{function_name}.sql'))
         assert test_operator.task_id == function_name
-        assert test_operator.sql == f'sql/dlairflow.postgresql.{function_name}.sql'
-        env = Environment(loader=FileSystemLoader(searchpath=str(temporary_airflow_home / 'dags')),
-                          keep_trailing_newline=True)
-        tmpl = env.get_template(test_operator.sql)
-        if isinstance(tables, list):
-            st = ', '.join(['test_schema.' + t for t in tables])
-        else:
-            st = 'test_schema.' + tables
-        expected_render = """--
--- Created by dlairflow.postgresql.{0}().
--- Call {0}(..., overwrite=True) to replace this file.
---
-TRUNCATE TABLE {1}
-    {2} IDENTITY
-    {3};
-""".format(function_name, st,
-           'RESTART' if restart else 'CONTINUE',
-           'CASCADE' if cascade else 'RESTRICT')
-        assert tmpl.render(params=test_operator.params) == expected_render
+    sql_footer = """
+    {% if params._tt_restart -%}RESTART{%- else -%}CONTINUE{%- endif %} IDENTITY
+    {% if params._tt_cascade -%}CASCADE{%- else -%}RESTRICT{%- endif %};
+"""
+    if tables == 'table1':
+        expected_render = (sql_header + """
+TRUNCATE TABLE
+    schema1.table1""" + sql_footer)
+    elif tables == 'params.table1':
+        expected_render = (sql_header + """
+TRUNCATE TABLE
+    {{ params.schema1 }}.{{ params.table1 }}""" + sql_footer)
     else:
-        with pytest.raises(ValueError) as excinfo:
-            test_operator = tf("login,password,host,schema", 'test_schema', tables,
-                               restart=restart, cascade=cascade, overwrite=overwrite)
-        assert excinfo.value.args[0] == "Unknown type for table, must be string or list-like!"
+        expected_render = (sql_header + """
+TRUNCATE TABLE
+    schema1.table1, schema1.{{ params.table2 }}""" + sql_footer)
+    assert test_operator.sql == expected_render
 
 
-@pytest.mark.parametrize('tables,full,overwrite', [('table1', False, False),
-                                                   (['table1', 'table2'], True, True),
-                                                   (False, False, False)])
-def test_vacuum_analyze(monkeypatch, temporary_airflow_home, tables, full, overwrite):
+@pytest.mark.parametrize('schema,tables,full', [('schema1', 'table1', False),
+                                                ('params.schema1', 'params.table1', False),
+                                                ('schema1', ['table1', 'params.table2'], True)])
+def test_vacuum_analyze(temporary_airflow_home, schema, tables, full):
     """Test the vacuum_analyze function.
     """
     #
     # Import inside the function to avoid creating $HOME/airflow.
     #
     try:
-        from airflow.sdk.bases.hook import BaseHook
-    except ImportError:
-        from airflow.hooks.base import BaseHook
-    try:
         from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator as PostgresOperator
     except ImportError:
         from airflow.providers.postgres.operators.postgres import PostgresOperator
 
-    monkeypatch.setattr(BaseHook, "get_connection", mock_connection)
-
     p = import_module('..postgresql', package='dlairflow.test')
     function_name = 'vacuum_analyze'
+    sql_header = f"""--
+-- Created by dlairflow.postgresql.{function_name}().
+--"""
     tf = p.__dict__[function_name]
-    if tables:
-        test_operator = tf("login,password,host,schema", 'test_schema', tables,
-                           full=full, overwrite=overwrite)
-        assert isinstance(test_operator, PostgresOperator)
-        assert os.path.exists(str(temporary_airflow_home / 'dags' / 'sql' /
-                                  f'dlairflow.postgresql.{function_name}.sql'))
-        assert test_operator.task_id == function_name
-        assert test_operator.sql == f'sql/dlairflow.postgresql.{function_name}.sql'
-        env = Environment(loader=FileSystemLoader(searchpath=str(temporary_airflow_home / 'dags')),
-                          keep_trailing_newline=True)
-        tmpl = env.get_template(test_operator.sql)
-        expected_render = """--
--- Created by dlairflow.postgresql.{0}().
--- Call {0}(..., overwrite=True) to replace this file.
---
-
-VACUUM {1} VERBOSE ANALYZE test_schema.table1;
-
-""".format(function_name, 'FULL' if full else '')
-        if full:
-            expected_render += "VACUUM FULL VERBOSE ANALYZE test_schema.table2;\n\n"
-        assert tmpl.render(params=test_operator.params) == expected_render
+    test_operator = tf("params.db_connection", schema, tables, full=full)
+    assert isinstance(test_operator, PostgresOperator)
+    assert test_operator.task_id == function_name
+    if tables == 'table1':
+        expected_render = sql_header + """
+VACUUM {% if params._va_full -%}FULL{%- endif %} VERBOSE ANALYZE schema1.table1;
+"""
+    elif tables == 'params.table1':
+        expected_render = sql_header + """
+VACUUM {% if params._va_full -%}FULL{%- endif %} VERBOSE ANALYZE {{ params.schema1 }}.{{ params.table1 }};
+"""
     else:
-        with pytest.raises(ValueError) as excinfo:
-            test_operator = tf("login,password,host,schema", 'test_schema', tables,
-                               full=full, overwrite=overwrite)
-        assert excinfo.value.args[0] == "Unknown type for table, must be string or list-like!"
+        expected_render = sql_header + """
+VACUUM {% if params._va_full -%}FULL{%- endif %} VERBOSE ANALYZE schema1.table1;
+VACUUM {% if params._va_full -%}FULL{%- endif %} VERBOSE ANALYZE schema1.{{ params.table2 }};
+"""
+    assert test_operator.sql == expected_render

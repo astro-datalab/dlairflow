@@ -37,8 +37,6 @@ import logging
 import warnings
 import yaml
 from astropy.io import fits
-# from sqlalchemy import MetaData
-from .postgresql import _connection_to_environment
 try:
     from airflow.sdk import task
 except ImportError:
@@ -47,6 +45,7 @@ try:
     from airflow.providers.standard.operators.bash import BashOperator
 except ImportError:
     from airflow.operators.bash import BashOperator
+from airflow.providers.sqlite.hooks.sqlite import SqliteHook
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 _has_felis = True
 try:
@@ -311,13 +310,20 @@ def validate_schema_file_task(*args, **kwargs):
     log = logging.getLogger('airflow.task')
     log.info(str(args))
     log.info(list(kwargs.keys()))
+    if isinstance(args[0], tuple):  # pragma: no cover
+        # See test/test_meta_tasks.py for tests of this function.
+        # Eventually we will add a test for this line.
+        filename = kwargs['task_instance'].xcom_pull(task_ids=args[0][0], key=args[0][1])
+    else:
+        filename = args[0]
+    log.info(filename)
     cleaned_kwargs = dict()
     for k in ('check_description', 'check_redundant_datatypes',
               'check_tap_table_indexes', 'check_tap_principal'):
         if k in kwargs:
             cleaned_kwargs[k] = kwargs[k]
     log.info(list(cleaned_kwargs.keys()))
-    schema = validate_schema_file(*args, **cleaned_kwargs)  # noqa: F841
+    schema = validate_schema_file(filename, **cleaned_kwargs)  # noqa: F841
     return schema
 
 
@@ -511,7 +517,8 @@ def _connection_to_sqlalchemy_url(connection, db_type='postgresql'):
     Parameters
     ----------
     connection : :class:`str`
-        An Airflow database connection string.
+        An Airflow database connection string. This must be a "real" string,
+        not a template or runtime parameter. See below for details.
     db_type : :class:`str`, optional
         The "dialect plus driver" of the database.
 
@@ -520,13 +527,26 @@ def _connection_to_sqlalchemy_url(connection, db_type='postgresql'):
     :class:`str`
         A connection URL as a string.
 
+    Raises
+    ------
+    :exc:`ValueError`
+        If the database type is not supported.
+
     Notes
     -----
-    Although ``PostgresHook`` objects have a ``sqlalchemy_url`` attribute,
-    not all subclasses of ``BaseHook`` are guaranteed to have such an attribute.
+    * Unlike SQL *Operators*, Hooks to not automatically render templates
+      such as the connection ID. Therefore ``connection`` must be already
+      rendered before being passed to this function.
+    * Although ``PostgresHook`` objects have a ``sqlalchemy_url`` attribute,
+      not all subclasses of ``BaseHook`` are guaranteed to have such an attribute.
     """
-    env = _connection_to_environment(connection)
-    return f"{db_type}://{env['PGUSER']}:{env['PGPASSWORD']}@{env['PGHOST']}/{env['PGDATABASE']}"
+    if db_type == 'postgresql':
+        hook = PostgresHook(postgres_conn_id=connection)
+    elif db_type == 'sqlite':
+        hook = SqliteHook(sqlite_conn_id=connection)
+    else:
+        raise ValueError(f"Unsupported database type: {db_type}!")
+    return hook.sqlalchemy_url
 
 
 def validate_database(schema_file, connection, db_type='postgresql', id_generation=False):

@@ -35,6 +35,9 @@ def cleanup_airflow_home():
     """Remove the temporary ``AIRFLOW_HOME``.
     """
     airflow_home = os.environ['AIRFLOW_HOME']
+    from airflow import settings
+    if settings.engine:
+        settings.engine.dispose()
     del os.environ["AIRFLOW__DAG_PROCESSOR__DAG_BUNDLE_CONFIG_LIST"]
     del os.environ['AIRFLOW__CORE__UNIT_TEST_MODE']
     del os.environ['AIRFLOW_HOME']
