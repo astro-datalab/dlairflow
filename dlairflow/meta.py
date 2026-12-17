@@ -38,7 +38,8 @@ import warnings
 import yaml
 from astropy.io import fits
 # from sqlalchemy import MetaData
-from .postgresql import _connection_to_environment
+# from .postgresql import _connection_to_environment
+from .util import prepare_template_parameter
 try:
     from airflow.sdk import task
 except ImportError:
@@ -47,6 +48,7 @@ try:
     from airflow.providers.standard.operators.bash import BashOperator
 except ImportError:
     from airflow.operators.bash import BashOperator
+from airflow.providers.sqlite.hooks.sqlite import SqliteHook
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 _has_felis = True
 try:
@@ -527,13 +529,24 @@ def _connection_to_sqlalchemy_url(connection, db_type='postgresql'):
     :class:`str`
         A connection URL as a string.
 
+    Raises
+    ------
+    :exc:`ValueError`
+        If the database type is not supported.
+
     Notes
     -----
     Although ``PostgresHook`` objects have a ``sqlalchemy_url`` attribute,
     not all subclasses of ``BaseHook`` are guaranteed to have such an attribute.
     """
-    env = _connection_to_environment(connection)
-    return f"{db_type}://{env['PGUSER']}:{env['PGPASSWORD']}@{env['PGHOST']}/{env['PGDATABASE']}"
+    _conn = prepare_template_parameter(connection)
+    if db_type == 'postgresql':
+        hook = PostgresHook(postgres_conn_id=_conn)
+    elif db_type == 'sqlite':
+        hook = SqliteHook(conn_name_attr=_conn)
+    else:
+        raise ValueError(f"Unsupported database type: {db_type}!")
+    return hook.sqlalchemy_url
 
 
 def validate_database(schema_file, connection, db_type='postgresql', id_generation=False):

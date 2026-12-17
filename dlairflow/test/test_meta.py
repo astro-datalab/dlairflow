@@ -523,20 +523,32 @@ def test_convert_bool(temporary_airflow_home):  # noqa: F811
     with pytest.raises(ValueError, match="could not convert string to bool"):
         convert_bool('foo')
 
-
-def test__connection_to_sqlalchemy_url(monkeypatch, temporary_airflow_home):  # noqa: F811
+@pytest.mark.parametrize('db_type,hook', [('postgresql', 'PostgresHook'),
+                                          ('sqlite', 'SqliteHook'),
+                                          ('mysql', 'MysqlHook')])
+def test__connection_to_sqlalchemy_url(monkeypatch, temporary_airflow_home, db_type, hook):  # noqa: F811
     """Test validation of database tables.
 
     Note that DatabaseDiff currently has some problems with PostgreSQL,
     so we'll mock up a number of functions.
     """
-    def mock_environment(connection):
-        return {'PGUSER': 'mock', 'PGPASSWORD': 'mock', 'PGHOST': 'mock', 'PGDATABASE': 'mock'}
-    monkeypatch.setattr('dlairflow.meta._connection_to_environment', mock_environment)
+    mock_hook = MagicMock()
+    mock_hook.sqlalchemy_url = f"{db_type}://mock:mock@mock/mock"
+    mock_Hook = MagicMock()
+    mock_Hook.return_value = mock_hook
+    if db_type != 'mysql':
+        monkeypatch.setattr(f'dlairflow.meta.{hook}', mock_Hook)
+    # def mock_environment(connection):
+    #     return {'PGUSER': 'mock', 'PGPASSWORD': 'mock', 'PGHOST': 'mock', 'PGDATABASE': 'mock'}
+    # monkeypatch.setattr('dlairflow.meta._connection_to_environment', mock_environment)
     p = import_module('..meta', package='dlairflow.test')
     _connection_to_sqlalchemy_url = p.__dict__['_connection_to_sqlalchemy_url']
-    url = _connection_to_sqlalchemy_url('foo')
-    assert url == "postgresql://mock:mock@mock/mock"
+    if db_type == 'mysql':
+        with pytest.raises(ValueError, match='Unsupported database type'):
+            url = _connection_to_sqlalchemy_url('foo', db_type=db_type)
+    else:
+        url = _connection_to_sqlalchemy_url('foo', db_type=db_type)
+        assert url == f"{db_type}://mock:mock@mock/mock"
 
 
 def test_validate_database(monkeypatch, temporary_airflow_home, temporary_felis_file):  # noqa: F811
@@ -548,10 +560,10 @@ def test_validate_database(monkeypatch, temporary_airflow_home, temporary_felis_
     if not has_felis:
         pytest.skip("Felis is not installed in the environment.")
 
-    def mock_environment(connection):
-        return {'PGUSER': 'mock', 'PGPASSWORD': 'mock', 'PGHOST': 'mock', 'PGDATABASE': 'mock'}
+    def mock_url(connection, db_type):
+        return 'mock://mock:mock@mock/mock'
 
-    monkeypatch.setattr('dlairflow.meta._connection_to_environment', mock_environment)
+    monkeypatch.setattr('dlairflow.meta._connection_to_sqlalchemy_url', mock_url)
 
     def mock_create_metadata(FILE, id_generation=False):
         return FILE.read()
