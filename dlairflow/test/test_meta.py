@@ -523,6 +523,7 @@ def test_convert_bool(temporary_airflow_home):  # noqa: F811
     with pytest.raises(ValueError, match="could not convert string to bool"):
         convert_bool('foo')
 
+
 @pytest.mark.parametrize('db_type,hook', [('postgresql', 'PostgresHook'),
                                           ('sqlite', 'SqliteHook'),
                                           ('mysql', 'MysqlHook')])

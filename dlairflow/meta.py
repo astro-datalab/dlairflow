@@ -520,7 +520,8 @@ def _connection_to_sqlalchemy_url(connection, db_type='postgresql'):
     Parameters
     ----------
     connection : :class:`str`
-        An Airflow database connection string.
+        An Airflow database connection string. This must be a "real" string,
+        not a template or runtime parameter. See below for details.
     db_type : :class:`str`, optional
         The "dialect plus driver" of the database.
 
@@ -536,14 +537,16 @@ def _connection_to_sqlalchemy_url(connection, db_type='postgresql'):
 
     Notes
     -----
-    Although ``PostgresHook`` objects have a ``sqlalchemy_url`` attribute,
-    not all subclasses of ``BaseHook`` are guaranteed to have such an attribute.
+    * Unlike SQL *Operators*, Hooks to not automatically render templates
+      such as the connection ID. Therefore ``connection`` must be already
+      rendered before being passed to this function.
+    * Although ``PostgresHook`` objects have a ``sqlalchemy_url`` attribute,
+      not all subclasses of ``BaseHook`` are guaranteed to have such an attribute.
     """
-    _conn = prepare_template_parameter(connection)
     if db_type == 'postgresql':
-        hook = PostgresHook(postgres_conn_id=_conn)
+        hook = PostgresHook(postgres_conn_id=connection)
     elif db_type == 'sqlite':
-        hook = SqliteHook(conn_name_attr=_conn)
+        hook = SqliteHook(sqlite_conn_id=connection)
     else:
         raise ValueError(f"Unsupported database type: {db_type}!")
     return hook.sqlalchemy_url
